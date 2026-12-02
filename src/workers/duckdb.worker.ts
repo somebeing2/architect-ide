@@ -1,18 +1,24 @@
 /// <reference lib="webworker" />
 import * as duckdb from '@duckdb/duckdb-wasm';
-import type { ArrowPayload } from '../utils/engineBridge';
+import type { CsvPayload } from '../utils/engineBridge';
+import { safeIdentifier } from '../lib/sql';
 
 let db: duckdb.AsyncDuckDB | null = null;
 let conn: duckdb.AsyncDuckDBConnection | null = null;
+let fileCounter = 0;
 
-async function initDB() {
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function initDB(): Promise<void> {
   if (db) return;
   const JSDELIVR_BUNDLES = duckdb.getJsDelivrBundles();
   const bundle = await duckdb.selectBundle(JSDELIVR_BUNDLES);
 
   // We are already inside a Web Worker. DuckDB-WASM can instantiate its own background worker.
   const workerUrl = URL.createObjectURL(
-    new Blob([`importScripts("${bundle.mainWorker!}");`], { type: 'text/javascript' })
+    new Blob([`importScripts("${bundle.mainWorker!}");`], { type: 'text/javascript' }),
   );
   const worker = new Worker(workerUrl);
   const logger = new duckdb.VoidLogger();
@@ -22,55 +28,76 @@ async function initDB() {
   conn = await db.connect();
 }
 
+/** Ingest CSV text exported by the Python/R engines. */
+async function ingestCsv(payload: CsvPayload): Promise<void> {
+  if (!db || !conn) throw new Error('DuckDB is not initialized.');
+
+  const quoted = safeIdentifier(payload.tableName);
+  if (!quoted) {
+    throw new Error(`Refusing to create table: "${payload.tableName}" is not a valid identifier.`);
+  }
+
+  const fileName = `bridge_${fileCounter++}.csv`;
+  await db.registerFileText(fileName, payload.csvText);
+  await conn.query(`DROP TABLE IF EXISTS ${quoted}`);
+  await conn.query(
+    `CREATE TABLE ${quoted} AS SELECT * FROM read_csv_auto('${fileName}', header=true, null_padding=true)`,
+  );
+  self.postMessage({
+    type: 'TABLE_LOADED',
+    tableName: payload.tableName,
+    source: payload.source,
+    byteLength: new TextEncoder().encode(payload.csvText).byteLength,
+  });
+}
+
 self.onmessage = async (e: MessageEvent) => {
-  const { type, payload } = e.data;
+  const { type, payload } = e.data as { type: string; payload: Record<string, unknown> };
 
   if (type === 'INIT') {
     try {
       await initDB();
       self.postMessage({ type: 'READY' });
-    } catch (err: any) {
-      self.postMessage({ type: 'ERROR', error: err.message });
+    } catch (err: unknown) {
+      self.postMessage({ type: 'ERROR', error: errorMessage(err) });
     }
-  }
-  else if (type === 'SET_PORT') {
+  } else if (type === 'SET_PORT') {
     const port = e.ports[0];
     port.onmessage = async (msg) => {
-      const payload = msg.data as ArrowPayload;
-      if (payload.type === 'ARROW_DATA' && db && conn) {
-        // We received Arrow IPC buffer from Pyodide or R!
-        try {
-          const { tableName, buffer, source } = payload;
-          await db.registerFileBuffer(tableName + '.recordbatch', buffer);
-          await conn.query(`DROP TABLE IF EXISTS ${tableName}`);
-          await conn.query(`CREATE TABLE ${tableName} AS SELECT * FROM read_ipc('${tableName}.recordbatch')`);
-          self.postMessage({ type: 'ARROW_LOADED', tableName, source, byteLength: buffer.byteLength });
-        } catch (err: any) {
-          self.postMessage({ type: 'ERROR', error: 'Arrow Load Error: ' + err.message });
+      const data = msg.data as CsvPayload;
+      try {
+        if (data.type === 'CSV_DATA') {
+          await ingestCsv(data);
         }
+      } catch (err: unknown) {
+        self.postMessage({ type: 'ERROR', error: 'CSV Load Error: ' + errorMessage(err) });
       }
     };
-  }
-  else if (type === 'MOUNT_WORKSPACE') {
+  } else if (type === 'MOUNT_WORKSPACE') {
     if (!db) return;
     try {
-      for (const file of payload.files) {
+      const files = payload.files as File[];
+      for (const file of files) {
         try {
-          await db.registerFileHandle('/mnt/' + file.name, file, duckdb.DuckDBDataProtocol.BROWSER_FILEREADER, true);
-        } catch (e) {
-          console.warn(`Could not register duckdb file handle for ${file.name}`, e);
+          await db.registerFileHandle(
+            '/mnt/' + file.name,
+            file,
+            duckdb.DuckDBDataProtocol.BROWSER_FILEREADER,
+            true,
+          );
+        } catch (err: unknown) {
+          console.warn(`Could not register duckdb file handle for ${file.name}`, err);
         }
       }
-      self.postMessage({ type: 'LOG', msg: '>>> DuckDB registered workplace files.' });
-    } catch (err: any) {
-      self.postMessage({ type: 'ERROR', error: 'Failed to parse workspace in DuckDB: ' + err.message });
+      self.postMessage({ type: 'LOG', msg: '>>> DuckDB registered workspace files.' });
+    } catch (err: unknown) {
+      self.postMessage({ type: 'ERROR', error: 'Failed to parse workspace in DuckDB: ' + errorMessage(err) });
     }
-  }
-  else if (type === 'RUN_SQL') {
+  } else if (type === 'RUN_SQL') {
     if (!conn) return;
     try {
-      const result = await conn.query(payload.sql) as any;
-      const columns = result.schema.fields.map((f: any) => f.name);
+      const result = await conn.query(String(payload.sql));
+      const columns = result.schema.fields.map((f) => f.name);
       const rows: string[][] = [];
 
       for (const batch of result.batches) {
@@ -92,25 +119,29 @@ self.onmessage = async (e: MessageEvent) => {
           columns,
           rows,
           rowCount: rows.length,
-          durationMs: payload.t0 ? Math.round(performance.now() - payload.t0) : 0,
-        }
+          // Duration is measured on the caller's clock (see useDuckDB.runSQL).
+          durationMs: 0,
+        },
       });
-    } catch (err: any) {
-      self.postMessage({ type: 'ERROR', error: err.message, id: payload.id });
+    } catch (err: unknown) {
+      self.postMessage({ type: 'ERROR', error: errorMessage(err), id: payload.id });
     }
-  }
-  else if (type === 'LOAD_CSV') {
+  } else if (type === 'LOAD_CSV') {
     if (!db || !conn) return;
     try {
-      await db.registerFileText('data.csv', payload.csvData);
-      await conn.query('DROP TABLE IF EXISTS data');
-      await conn.query("CREATE TABLE data AS SELECT * FROM read_csv_auto('data.csv', header=true)");
+      const csvData = String(payload.csvData ?? '');
+      if (csvData.trim() === '') throw new Error('The CSV is empty.');
 
-      const encoder = new TextEncoder();
-      const byteLength = encoder.encode(payload.csvData).byteLength;
+      await db.registerFileText('data.csv', csvData);
+      await conn.query('DROP TABLE IF EXISTS data');
+      await conn.query(
+        "CREATE TABLE data AS SELECT * FROM read_csv_auto('data.csv', header=true, null_padding=true)",
+      );
+
+      const byteLength = new TextEncoder().encode(csvData).byteLength;
       self.postMessage({ type: 'CSV_LOADED', id: payload.id, byteLength });
-    } catch (err: any) {
-      self.postMessage({ type: 'ERROR', error: err.message, id: payload.id });
+    } catch (err: unknown) {
+      self.postMessage({ type: 'ERROR', error: errorMessage(err), id: payload.id });
     }
   }
 };
