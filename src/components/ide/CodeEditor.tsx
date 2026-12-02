@@ -73,6 +73,26 @@ export function CodeEditor({ code, onChange, onRun, running, title }: CodeEditor
     setTimeout(() => setCopied(false), 2000);
   };
 
+  // Tab inserts four spaces, Shift+Tab removes up to four leading spaces.
+  // setRangeText keeps the browser undo stack intact.
+  const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    const ta = e.currentTarget;
+
+    if (!e.shiftKey) {
+      ta.setRangeText('    ', ta.selectionStart, ta.selectionEnd, 'end');
+    } else {
+      const start = ta.selectionStart;
+      const lineStart = ta.value.lastIndexOf('\n', start - 1) + 1;
+      const removable = ta.value.slice(lineStart, start).match(/ {1,4}$/)?.[0].length ?? 0;
+      if (removable > 0) {
+        ta.setRangeText('', start - removable, start, 'end');
+      }
+    }
+    onChange(ta.value);
+  }, [onChange]);
+
   const lines = code.split('\n');
 
   return (
@@ -152,6 +172,8 @@ export function CodeEditor({ code, onChange, onRun, running, title }: CodeEditor
             value={code}
             onChange={e => onChange(e.target.value)}
             onScroll={handleScroll}
+            onKeyDown={handleKeyDown}
+            aria-label="Code editor"
             spellCheck={false}
             className="scrollbar-thin"
             style={{

@@ -23,7 +23,7 @@ export function Terminal({ output, onClear, loading }: TerminalProps) {
           <TerminalIcon className="w-3.5 h-3.5 text-terminal-foreground" />
           <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Terminal</span>
         </div>
-        <button onClick={onClear} className="text-muted-foreground hover:text-foreground transition-colors">
+        <button onClick={onClear} aria-label="Clear terminal" title="Clear terminal" className="text-muted-foreground hover:text-foreground transition-colors">
           <Trash2 className="w-3.5 h-3.5" />
         </button>
       </div>
