@@ -27,9 +27,17 @@ import { type Template } from '@/lib/templates';
 import { useAppContext } from '@/context/AppContext';
 import { type Theme } from '@/context/AppContext';
 import { useFileSystem } from '@/hooks/useFileSystem';
+import { parseCSV, validateCSV } from '@/lib/csv';
 
 const TITANIC_URL =
   'https://raw.githubusercontent.com/datasciencedojo/datasets/master/titanic.csv';
+
+function deriveHistoryName(source: string): string {
+  const lines = source.split('\n').map(l => l.trim()).filter(Boolean);
+  const comment = lines.find(l => l.startsWith('#'));
+  const candidate = (comment ?? lines[0] ?? '').replace(/^#\s*/, '').trim();
+  return (candidate || 'Analysis').slice(0, 60);
+}
 
 const THEMES: { value: Theme; label: string }[] = [
   { value: 'default-dark', label: 'Default Dark' },
@@ -76,63 +84,107 @@ export function IDELayout() {
 
   // Row count used by the processing overlay
   const rowCount = useMemo(() => {
-    if (!csvData) return 0;
-    return csvData.trim().split('\n').length - 1;
+    if (csvData === null) return 0;
+    return parseCSV(csvData).rows.length;
   }, [csvData]);
 
-  const { output: pyOutput, clearOutput: clearPy, appendOutput: appendPy, runCode: runPy, loadExcel, loading: pyodideLoading, ready: pyodideReady, configPort: configPyPort, loadPyodide, exportToSQL: pyExportToSQL, mountWorkspace: mountWorkspacePy } = usePyodide();
-  const { output: rOutput, clearOutput: clearR, appendOutput: appendR, runCode: runR, loading: webrLoading, ready: webrReady, configPort: configWebRPort, loadWebR, exportToSQL: rExportToSQL, mountWorkspace: mountWorkspaceR } = useWebR();
-  const { loading: duckLoading, ready: duckReady, loadCSV: duckLoadCSV, runSQL, initDB, activeTables, mountWorkspace: mountWorkspaceDuck } = useDuckDB();
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const {
+    output: pyOutput, clearOutput: clearPy, appendOutput: appendPy, runCode: runPy,
+    loadExcel, loading: pyodideLoading, ready: pyodideReady, error: pyodideError,
+    retry: retryPyodide, configPort: configPyPort, exportToSQL: pyExportToSQL,
+    mountWorkspace: mountWorkspacePy,
+  } = usePyodide();
+  const {
+    output: rOutput, clearOutput: clearR, appendOutput: appendR, runCode: runR,
+    loading: webrLoading, ready: webrReady, error: webrError, retry: retryWebR,
+    configPort: configWebRPort, loadWebR, exportToSQL: rExportToSQL,
+    mountWorkspace: mountWorkspaceR,
+  } = useWebR();
+  const {
+    loading: duckLoading, ready: duckReady, error: duckError, clearError: clearDuckError,
+    loadCSV: duckLoadCSV, runSQL, initDB, activeTables, mountWorkspace: mountWorkspaceDuck,
+  } = useDuckDB();
   const workersLinked = useRef(false);
+  const [fileError, setFileError] = useState<string | null>(null);
 
   const activeOutput = editorMode === 'r' ? rOutput : pyOutput;
   const activeClearOutput = editorMode === 'r' ? clearR : clearPy;
   const activeAppendOutput = editorMode === 'r' ? appendR : appendPy;
 
-  // ── Initialize and link workers securely off-thread ────────────────────
+  // ── Initialize DuckDB and Pyodide (WebR starts lazily, see below) ──────
   useEffect(() => {
+    let cancelled = false;
     async function setupWorkers() {
       if (workersLinked.current) return;
       workersLinked.current = true;
       try {
-        const { pyodidePort, webrPort } = await initDB();
+        const { pyodidePort } = await initDB();
+        if (cancelled) return;
         await configPyPort(pyodidePort);
-        await configWebRPort(webrPort);
-
-        if (canvasRef.current && 'transferControlToOffscreen' in canvasRef.current) {
-          const offscreen = canvasRef.current.transferControlToOffscreen();
-          const pWorker = await loadPyodide();
-          pWorker.postMessage({ type: 'SET_CANVAS', canvas: offscreen }, [offscreen]);
-        }
-
-        // Pre-warm WebR
-        await loadWebR();
       } catch (err) {
-        console.error("Failed to link workers:", err);
+        // The hook already appends a visible error to the terminal; keep the
+        // console trace for debugging.
+        console.error('Failed to link workers:', err);
       }
     }
     setupWorkers();
-  }, [initDB, configPyPort, loadPyodide, configWebRPort, loadWebR]);
+    return () => { cancelled = true; };
+  }, [initDB, configPyPort]);
+
+  // WebR is started only when the user first switches to R. Its package
+  // repository can take minutes (or be unreachable) and must never gate
+  // Python or SQL execution.
+  useEffect(() => {
+    if (editorMode !== 'r') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        // WebR needs its DuckDB MessagePort before it can export data.frames.
+        const { webrPort } = await initDB();
+        if (cancelled) return;
+        await configWebRPort(webrPort);
+      } catch {
+        // The hook appends the initialisation error to the terminal.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [editorMode, initDB, configWebRPort]);
+
+  // Surface DuckDB bridge/load errors in the terminal instead of dropping them.
+  useEffect(() => {
+    if (!duckError) return;
+    appendPy(`Error: DuckDB — ${duckError}`);
+    clearDuckError();
+  }, [duckError, appendPy, clearDuckError]);
 
   // ── File handlers ────────────────────────────────────────────────────────
   const handleFileLoaded = useCallback((data: string, fileName: string) => {
+    const validation = validateCSV(data);
+    if (!validation.ok) {
+      setFileError(`${fileName}: ${validation.error}`);
+      appendPy(`Error: Could not load ${fileName} — ${validation.error}`);
+      return;
+    }
+    setFileError(null);
     setCsvData(data);
     setCsvFileName(fileName);
-  }, [setCsvData, setCsvFileName]);
+    appendPy(`>>> Loaded ${fileName} — ${validation.rowCount.toLocaleString()} rows, ${validation.headers.length} columns`);
+  }, [setCsvData, setCsvFileName, appendPy]);
 
-  // ── Excel file handler — converts to CSV via Pyodide/pandas ─────────────
+  // ── Excel file handler — converted to CSV text by Pyodide/pandas ───────
   const handleExcelLoaded = useCallback(async (buffer: ArrayBuffer, fileName: string) => {
     try {
       const csv = await loadExcel(buffer);
-      setCsvData(csv);
-      setCsvFileName(fileName);
-    } catch {
-      // error already logged in terminal via usePyodide
+      handleFileLoaded(csv, fileName.replace(/\.(xlsx|xls)$/i, '.csv'));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setFileError(`${fileName}: ${message}`);
+      appendPy(`Error: Could not convert ${fileName} — ${message}`);
     }
-  }, [loadExcel, setCsvData, setCsvFileName]);
+  }, [loadExcel, handleFileLoaded, appendPy]);
 
   const handleClearFile = useCallback(() => {
+    setFileError(null);
     setCsvData(null);
     setCsvFileName('');
   }, [setCsvData, setCsvFileName]);
@@ -160,46 +212,60 @@ export function IDELayout() {
         setWorkspaceName(workspace.directoryName);
         setWorkspaceFiles(workspace.files);
         // Post the files to workers
-        await activeAppendOutput('>>> Mounting local workspace: ' + workspace.directoryName + '...');
-        try { await mountWorkspacePy(workspace.files); } catch { }
-        try { await mountWorkspaceR(workspace.files); } catch { }
-        try { await mountWorkspaceDuck(workspace.files); } catch { }
-        await activeAppendOutput('>>> Workspace universally bridged to Pyodide, WebR, and DuckDB at /mnt');
+        activeAppendOutput('>>> Mounting local workspace: ' + workspace.directoryName + '...');
+        try { await mountWorkspacePy(workspace.files); } catch { /* reported in terminal */ }
+        try { await mountWorkspaceR(workspace.files); } catch { /* WebR starts on demand */ }
+        try { await mountWorkspaceDuck(workspace.files); } catch { /* reported in terminal */ }
+        activeAppendOutput('>>> Workspace bridged to Pyodide and DuckDB at /mnt');
       }
-    } catch (e: any) {
-      activeAppendOutput('>>> Workspace error: ' + (e?.message || String(e)));
+    } catch (err: unknown) {
+      activeAppendOutput('>>> Workspace error: ' + (err instanceof Error ? err.message : String(err)));
     }
-  }, [requestWorkspace, setWorkspaceName, setWorkspaceFiles, activeAppendOutput]);
+  }, [requestWorkspace, setWorkspaceName, setWorkspaceFiles, activeAppendOutput, mountWorkspacePy, mountWorkspaceR, mountWorkspaceDuck]);
 
   // ── Run code ─────────────────────────────────────────────────────────────
   const handleRunCode = useCallback(async () => {
-    if (!csvData) return;
+    if (csvData === null) return;
+    const source = editorMode === 'r' ? rCode : code;
     setRunning(true);
     const t0 = performance.now();
-    let result;
-    if (editorMode === 'r') {
-      result = await runR(rCode, csvData);
-    } else {
-      result = await runPy(code, csvData);
+
+    try {
+      const result = editorMode === 'r'
+        ? await runR(rCode, csvData)
+        : await runPy(code, csvData);
+
+      setLastRunMs(Math.round(performance.now() - t0));
+
+      if (result.stdout.trim()) activeAppendOutput(result.stdout.replace(/\n$/, ''));
+      if (result.stderr.trim()) {
+        for (const line of result.stderr.replace(/\n$/, '').split('\n')) {
+          activeAppendOutput(line.startsWith('Error') ? line : `Error: ${line}`);
+        }
+      }
+
+      if (result.plotHtml) {
+        setPlotHtml(result.plotHtml);
+        // If the user is on the Editor tab, light up the Visualizer tab notification dot
+        if (activeMainTab === 'editor') setNewPlotReady(true);
+      }
+
+      if (result.success) {
+        addHistory({
+          id: crypto.randomUUID(),
+          name: deriveHistoryName(source),
+          timestamp: new Date().toISOString(),
+          code: source,
+        });
+      }
+    } catch (err: unknown) {
+      // A rejected run must always release the UI and surface its error.
+      setLastRunMs(Math.round(performance.now() - t0));
+      activeAppendOutput(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRunning(false);
     }
-    const ms = Math.round(performance.now() - t0);
-    setLastRunMs(ms);
-
-    if (result.plotHtml) {
-      setPlotHtml(result.plotHtml);
-      // If the user is on the Editor tab, light up the Visualizer tab notification dot
-      if (activeMainTab === 'editor') setNewPlotReady(true);
-    }
-
-    addHistory({
-      id: Date.now().toString(),
-      name: (editorMode === 'r' ? rCode : code).split('\n').find(l => l.startsWith('#'))?.replace('#', '').trim() || 'Analysis',
-      timestamp: new Date().toISOString(),
-      code: editorMode === 'r' ? rCode : code,
-    });
-
-    setRunning(false);
-  }, [code, rCode, editorMode, csvData, runPy, runR, setPlotHtml, addHistory, activeMainTab]);
+  }, [code, rCode, editorMode, csvData, runPy, runR, setPlotHtml, addHistory, activeMainTab, activeAppendOutput]);
 
   // ── Run SQL via DuckDB ────────────────────────────────────────────────────
   const handleRunSQL = useCallback(async () => {
@@ -207,24 +273,33 @@ export function IDELayout() {
     setRunning(true);
     activeAppendOutput('>>> Running SQL via DuckDB…');
     try {
-      if (csvData) await duckLoadCSV(csvData);
+      if (csvData !== null) await duckLoadCSV(csvData);
       const result = await runSQL(sqlCode);
       setLastRunMs(result.durationMs);
       activeAppendOutput(formatQueryResult(result));
     } catch (err: unknown) {
       activeAppendOutput(`SQL Error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRunning(false);
     }
-    setRunning(false);
   }, [csvData, sqlCode, duckLoadCSV, runSQL, activeAppendOutput]);
 
   // ── Export to SQL ────────────────────────────────────────────────────────
   const handleExportToSQL = useCallback(async () => {
-    if (editorMode === 'python') {
-      activeAppendOutput('>>> Exporting Python `data` to SQL table `python_data`...');
-      await pyExportToSQL('python_data');
-    } else if (editorMode === 'r') {
-      activeAppendOutput('>>> Exporting R `data` to SQL table `r_data`...');
-      await rExportToSQL('r_data');
+    const tableName = editorMode === 'r' ? 'r_data' : 'python_data';
+    const label = editorMode === 'r' ? 'R' : 'Python';
+    activeAppendOutput(`>>> Exporting ${label} \`data\` to SQL table \`${tableName}\`…`);
+    try {
+      const result = editorMode === 'r'
+        ? await rExportToSQL(tableName)
+        : await pyExportToSQL(tableName);
+      if (result.exportedTables.includes(tableName)) {
+        activeAppendOutput(`>>> Exported ${tableName} to DuckDB. Run SELECT * FROM ${tableName} to query it.`);
+      } else {
+        activeAppendOutput(`>>> Export finished, but no table named ${tableName} was created.`);
+      }
+    } catch (err: unknown) {
+      activeAppendOutput(`Error: Export failed — ${err instanceof Error ? err.message : String(err)}`);
     }
   }, [editorMode, pyExportToSQL, rExportToSQL, activeAppendOutput]);
 
@@ -242,24 +317,40 @@ export function IDELayout() {
     setCode(generatedCode);
     setActiveMainTab('editor');
     // Auto-run if we have data
-    if (csvData) {
-      setRunning(true);
-      const t0 = performance.now();
+    if (csvData === null) return;
+    setRunning(true);
+    const t0 = performance.now();
+    try {
       const result = await runPy(generatedCode, csvData);
-      const ms = Math.round(performance.now() - t0);
-      setLastRunMs(ms);
+      setLastRunMs(Math.round(performance.now() - t0));
+      if (result.stdout.trim()) appendPy(result.stdout.replace(/\n$/, ''));
+      if (result.stderr.trim()) {
+        for (const line of result.stderr.replace(/\n$/, '').split('\n')) {
+          appendPy(`Error: ${line}`);
+        }
+      }
       if (result.plotHtml) setPlotHtml(result.plotHtml);
+      if (result.success) {
+        addHistory({
+          id: crypto.randomUUID(),
+          name: deriveHistoryName(generatedCode),
+          timestamp: new Date().toISOString(),
+          code: generatedCode,
+        });
+      }
+    } catch (err: unknown) {
+      appendPy(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
       setRunning(false);
     }
-  }, [setCode, setActiveMainTab, csvData, runPy, setPlotHtml]);
+  }, [setCode, setActiveMainTab, csvData, runPy, setPlotHtml, appendPy, addHistory]);
 
   // ── AI generation ────────────────────────────────────────────────────────
   const getCSVSchema = useCallback(() => {
-    if (!csvData) return '';
-    const lines = csvData.trim().split('\n');
-    const headers = lines[0];
-    const sample = lines.slice(1, 3).join('\n');
-    return `Columns: ${headers}\nSample:\n${sample}`;
+    if (csvData === null) return '';
+    const { headers, rows } = parseCSV(csvData, { maxRows: 3 });
+    const sample = rows.map(r => r.join(', ')).join('\n');
+    return `Columns: ${headers.join(', ')}\nSample:\n${sample}`;
   }, [csvData]);
 
   const handleAIGenerate = useCallback(async () => {
@@ -303,8 +394,9 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
   const handleDownloadReport = useCallback(() => {
     if (!plotHtml) return;
 
-    const rowCount = csvData ? csvData.trim().split('\n').length - 1 : 0;
-    const columns = csvData ? csvData.trim().split('\n')[0] : '';
+    const parsed = csvData ? parseCSV(csvData, { maxRows: 1 }) : { headers: [], rows: [] };
+    const rowCount = csvData ? parseCSV(csvData).rows.length : 0;
+    const columns = parsed.headers.join(', ');
     const timestamp = new Date().toLocaleString();
 
     const reportHtml = `<!DOCTYPE html>
@@ -333,7 +425,7 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
   <div class="section">
     <h2>Data Summary</h2>
     <div class="stat"><strong>${rowCount}</strong><br/><span>Rows</span></div>
-    <div class="stat"><strong>${columns.split(',').length}</strong><br/><span>Columns</span></div>
+    <div class="stat"><strong>${parsed.headers.length}</strong><br/><span>Columns</span></div>
     <div class="columns" style="margin-top:10px;">Columns: ${columns}</div>
   </div>
 
@@ -362,7 +454,7 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
 
   // ── Render ───────────────────────────────────────────────────────────────
   return (
-    <div className="min-h-screen flex flex-col bg-background overflow-y-auto">
+    <div className="h-screen flex flex-col bg-background overflow-hidden">
 
       {/* ── Session restored toast ── */}
       {sessionRestored && !restoredDismissed && (
@@ -385,10 +477,10 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
         </div>
 
         <div className="flex items-center gap-1 flex-wrap">
-          <CSVDropzone onFileLoaded={handleFileLoaded} onExcelLoaded={handleExcelLoaded} fileName={csvFileName} onClear={handleClearFile} />
+          <CSVDropzone compact onFileLoaded={handleFileLoaded} onExcelLoaded={handleExcelLoaded} fileName={csvFileName} onClear={handleClearFile} />
 
           {/* Sample data button – only shown when no file is loaded */}
-          {!csvFileName && (
+          {csvData === null && (
             <button
               onClick={handleLoadTitanic}
               disabled={titanicLoading}
@@ -499,8 +591,16 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
         {/* Editor + preview area */}
         <div className="flex-1 flex flex-col overflow-hidden">
 
+          {fileError && (
+            <div role="alert" className="mx-4 mt-2 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive shrink-0">
+              <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span className="flex-1">{fileError}</span>
+              <button onClick={() => setFileError(null)} className="text-destructive/70 hover:text-destructive" aria-label="Dismiss file error">✕</button>
+            </div>
+          )}
+
           {/* Top: CSV preview or welcome screen */}
-          {csvData ? (
+          {csvData !== null ? (
             <div className="border-b border-border p-4 overflow-auto scrollbar-thin max-h-48 shrink-0">
               <DataPreview csvData={csvData} />
             </div>
@@ -536,7 +636,7 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
             </div>
           )}
 
-          {csvData && (
+          {csvData !== null && (
             <>
               {/* Main tabs: Editor | Visualizer */}
               <div className="flex items-center gap-0 px-4 pt-2 border-b border-border shrink-0 bg-card/50">
@@ -702,7 +802,12 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
                         code={editorMode === 'r' ? rCode : editorMode === 'python' ? code : sqlCode}
                         onChange={editorMode === 'r' ? setRCode : editorMode === 'python' ? setCode : setSqlCode}
                         onRun={editorMode === 'sql' ? handleRunSQL : handleRunCode}
-                        running={running || pyodideLoading || webrLoading}
+                        running={
+                          running ||
+                          (editorMode === 'python' && pyodideLoading) ||
+                          (editorMode === 'r' && webrLoading) ||
+                          (editorMode === 'sql' && duckLoading)
+                        }
                         title={editorMode === 'r' ? 'analysis.R' : editorMode === 'python' ? 'analysis.py' : 'query.sql'}
                       />
                     </div>
@@ -714,7 +819,7 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
                   </div>
 
                   {/* Terminal */}
-                  <div className={`shrink-0 transition-all duration-200 ${terminalExpanded ? 'h-48' : 'h-8'}`}>
+                  <div className={`relative shrink-0 transition-all duration-200 ${terminalExpanded ? 'h-48' : 'h-8'}`}>
                     <button
                       onClick={() => setTerminalExpanded(!terminalExpanded)}
                       className="absolute right-6 z-10 p-0.5 text-muted-foreground hover:text-foreground"
@@ -724,7 +829,16 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
                         ? <ChevronDown className="w-3.5 h-3.5" />
                         : <ChevronUp className="w-3.5 h-3.5" />}
                     </button>
-                    <Terminal output={activeOutput} onClear={activeClearOutput} loading={running || pyodideLoading || webrLoading} />
+                    <Terminal
+                      output={activeOutput}
+                      onClear={activeClearOutput}
+                      loading={
+                        running ||
+                        (editorMode === 'python' && pyodideLoading) ||
+                        (editorMode === 'r' && webrLoading) ||
+                        (editorMode === 'sql' && duckLoading)
+                      }
+                    />
                   </div>
                 </>
               )}
@@ -736,29 +850,37 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
       {/* ── Status bar ── */}
       <footer className="flex items-center justify-between px-4 py-1 bg-status-bar border-t border-border text-[11px] text-muted-foreground shrink-0">
         <div className="flex items-center gap-3">
-          <span className={`flex items-center gap-1 ${pyodideLoading ? 'text-warning' : pyodideReady ? 'text-success' : 'text-muted-foreground'}`}>
+          <span className={`flex items-center gap-1 ${pyodideLoading ? 'text-warning' : pyodideError ? 'text-destructive' : pyodideReady ? 'text-success' : 'text-muted-foreground'}`}>
             <span className="w-1.5 h-1.5 rounded-full bg-current" />
-            {pyodideLoading ? 'Loading Pyodide…' : pyodideReady ? 'Pyodide Ready' : 'Pyodide Idle'}
+            {pyodideLoading ? 'Loading Pyodide…' : pyodideError ? 'Pyodide Failed' : pyodideReady ? 'Pyodide Ready' : 'Pyodide Idle'}
           </span>
+          {pyodideError && (
+            <button onClick={() => { void retryPyodide().catch(() => { /* reported by the hook */ }); }} className="text-primary hover:underline">
+              Retry
+            </button>
+          )}
           {(duckReady || duckLoading) && (
             <span className={`flex items-center gap-1 ${duckLoading ? 'text-warning' : 'text-success'}`}>
               <span className="w-1.5 h-1.5 rounded-full bg-current" />
               {duckLoading ? 'DuckDB loading…' : 'DuckDB Ready'}
             </span>
           )}
-          <span className={`flex items-center gap-1 ${webrLoading ? 'text-warning' : webrReady ? 'text-success' : 'text-muted-foreground'}`}>
+          <span className={`flex items-center gap-1 ${webrLoading ? 'text-warning' : webrError ? 'text-destructive' : webrReady ? 'text-success' : 'text-muted-foreground'}`}>
             <span className="w-1.5 h-1.5 rounded-full bg-current" />
-            {webrLoading ? 'Loading WebR…' : webrReady ? 'WebR Ready' : 'WebR Idle'}
+            {webrLoading ? 'Loading WebR…' : webrError ? 'WebR Failed' : webrReady ? 'WebR Ready' : 'WebR Idle (starts on first run)'}
           </span>
-          <span className="hidden">{/* dummy to close span below */}
-          </span>
-          {csvFileName && <span>{csvFileName}</span>}
+          {webrError && (
+            <button onClick={() => { void retryWebR().catch(() => { /* reported by the hook */ }); }} className="text-primary hover:underline">
+              Retry
+            </button>
+          )}
+          {csvData !== null && <span>{csvFileName || 'restored.csv'}</span>}
           {lastRunMs !== undefined && <span>{lastRunMs}ms</span>}
         </div>
         <div className="flex items-center gap-3">
           <SecurityBadge />
           <span className="mobile-hidden">Pyodide · WebR</span>
-          <span className="mobile-hidden">Arrow Data</span>
+          <span className="mobile-hidden">Arrow / CSV bridge</span>
         </div>
       </footer>
 
@@ -776,11 +898,12 @@ Rules: Use pandas. If visualization needed, use plotly and store figure in varia
         onClose={() => setHealthOpen(false)}
         pyodideReady={pyodideReady}
         pyodideLoading={pyodideLoading}
+        pyodideError={pyodideError}
+        webrReady={webrReady}
+        webrLoading={webrLoading}
+        duckdbReady={duckReady}
         lastRunMs={lastRunMs}
       />
-
-      {/* Hidden canvas for Pyodide OffscreenCanvas background rendering */}
-      <canvas ref={canvasRef} style={{ display: 'none' }} width={800} height={600} />
 
       {/* Processing overlay — pill at bottom of screen while WASM is running */}
       <ProcessingOverlay running={running} rowCount={rowCount} />
