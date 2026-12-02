@@ -1,12 +1,13 @@
 import { useMemo, CSSProperties } from 'react';
 import { Table, Hash, Type } from 'lucide-react';
 import { List } from 'react-window';
+import { parseCSV } from '@/lib/csv';
 
 interface DataPreviewProps {
   csvData: string;
 }
 
-const ROW_HEIGHT    = 28;
+const ROW_HEIGHT = 28;
 const CONTAINER_MAX = 160;
 
 // Row props passed via the react-window v2 rowProps API
@@ -49,28 +50,26 @@ function VirtualRow({ ariaAttributes, index, style, rows, colWidth, colCount }: 
 
 export function DataPreview({ csvData }: DataPreviewProps) {
   const { headers, allRows, stats } = useMemo(() => {
-    const lines   = csvData.trim().split('\n');
-    const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
-    const allRows = lines.slice(1).map(line => line.split(',').map(c => c.trim().replace(/^"|"$/g, '')));
+    const { headers, rows } = parseCSV(csvData);
 
     const stats = headers.map((h, i) => {
-      const values      = allRows.map(r => r[i]).filter(Boolean);
+      const values = rows.map(r => r[i]).filter(Boolean);
       const numericVals = values.map(Number).filter(v => !isNaN(v));
-      const isNumeric   = numericVals.length > values.length * 0.5;
+      const isNumeric = values.length > 0 && numericVals.length > values.length * 0.5;
       return {
-        name   : h,
-        type   : isNumeric ? 'numeric' : 'string',
+        name: h,
+        type: isNumeric ? 'numeric' : 'string',
         nonNull: values.length,
-        total  : allRows.length,
-        unique : new Set(values).size,
+        total: rows.length,
+        unique: new Set(values).size,
       };
     });
 
-    return { headers, allRows, stats };
+    return { headers, allRows: rows, stats };
   }, [csvData]);
 
   // Column width: distribute equally, minimum 80px each
-  const colWidth   = Math.max(80, Math.floor(800 / Math.max(headers.length, 1)));
+  const colWidth = Math.max(80, Math.floor(800 / Math.max(headers.length, 1)));
   const listHeight = Math.min(CONTAINER_MAX, allRows.length * ROW_HEIGHT);
 
   return (
@@ -79,7 +78,7 @@ export function DataPreview({ csvData }: DataPreviewProps) {
         <Table className="w-4 h-4" />
         <span>
           {allRows.length > 0
-            ? `Preview (${allRows.length} row${allRows.length !== 1 ? 's' : ''})`
+            ? `Preview (${allRows.length.toLocaleString()} row${allRows.length !== 1 ? 's' : ''})`
             : 'No data'}
         </span>
       </div>
@@ -91,9 +90,9 @@ export function DataPreview({ csvData }: DataPreviewProps) {
           style={{ display: 'flex', width: headers.length * colWidth }}
           className="bg-secondary text-xs font-mono"
         >
-          {headers.map(h => (
+          {headers.map((h, i) => (
             <div
-              key={h}
+              key={`${i}-${h}`}
               style={{ width: colWidth, minWidth: colWidth }}
               className="px-3 py-2 text-left text-muted-foreground font-medium whitespace-nowrap overflow-hidden text-ellipsis"
             >
@@ -116,8 +115,8 @@ export function DataPreview({ csvData }: DataPreviewProps) {
 
       {/* Column stats */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
-        {stats.map(s => (
-          <div key={s.name} className="p-2 rounded bg-secondary/50 border border-border">
+        {stats.map((s, i) => (
+          <div key={`${i}-${s.name}`} className="p-2 rounded bg-secondary/50 border border-border">
             <div className="flex items-center gap-1.5 mb-1">
               {s.type === 'numeric'
                 ? <Hash className="w-3 h-3 text-primary" />

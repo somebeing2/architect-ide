@@ -26,6 +26,10 @@ export interface SystemHealthDrawerProps {
   onClose: () => void;
   pyodideReady: boolean;
   pyodideLoading: boolean;
+  pyodideError?: string | null;
+  webrReady: boolean;
+  webrLoading: boolean;
+  duckdbReady: boolean;
   lastRunMs?: number;
 }
 
@@ -42,6 +46,10 @@ export function SystemHealthDrawer({
   onClose,
   pyodideReady,
   pyodideLoading,
+  pyodideError,
+  webrReady,
+  webrLoading,
+  duckdbReady,
   lastRunMs,
 }: SystemHealthDrawerProps) {
   const [memory, setMemory] = useState<MemoryInfo | null>(null);
@@ -58,36 +66,56 @@ export function SystemHealthDrawer({
     setRefreshKey(k => k + 1);
   };
 
-  const pyodideStatus = pyodideLoading ? 'loading' : pyodideReady ? 'ok' : 'warn';
+  const pyodideStatus: HealthCard['status'] = pyodideLoading
+    ? 'loading'
+    : pyodideError
+      ? 'warn'
+      : pyodideReady
+        ? 'ok'
+        : 'warn';
 
   const cards: HealthCard[] = [
     {
       icon: Cpu,
       label: 'Pyodide Runtime',
-      value: pyodideLoading ? 'Loading…' : pyodideReady ? 'Ready' : 'Not loaded',
-      sub: 'Python 3.11 (WASM)',
+      value: pyodideLoading ? 'Loading…' : pyodideError ? 'Failed' : pyodideReady ? 'Ready' : 'Not loaded',
+      sub: pyodideError ? pyodideError : 'Python 3.12 (Pyodide 0.27, WASM)',
       status: pyodideStatus,
     },
     {
       icon: HardDrive,
-      label: 'WASM Memory',
+      label: 'JS Heap',
       value: memory ? `${memory.used} MB used` : 'N/A',
-      sub: memory ? `${memory.total} MB total · ${memory.limit} MB limit` : 'performance.memory not available',
+      sub: memory ? `${memory.total} MB total · ${memory.limit} MB limit (JS heap, not the WASM heap)` : 'performance.memory is only available in Chromium browsers',
       status: memory ? (memory.used / memory.limit > 0.8 ? 'warn' : 'ok') : 'warn',
     },
     {
       icon: Package,
       label: 'pandas',
-      value: 'Pre-loaded',
-      sub: 'Data manipulation library',
-      status: pyodideReady ? 'ok' : 'loading',
+      value: pyodideReady ? 'Loaded' : pyodideLoading ? 'Loading…' : 'Not loaded',
+      sub: 'Loaded at Pyodide startup',
+      status: pyodideReady ? 'ok' : pyodideLoading ? 'loading' : 'warn',
     },
     {
       icon: Package,
       label: 'plotly',
-      value: 'Pre-loaded',
-      sub: 'Interactive visualizations',
-      status: pyodideReady ? 'ok' : 'loading',
+      value: pyodideReady ? 'Installed' : pyodideLoading ? 'Installing…' : 'Not loaded',
+      sub: 'Installed with micropip; charts still fetch plotly.js from its CDN',
+      status: pyodideReady ? 'ok' : pyodideLoading ? 'loading' : 'warn',
+    },
+    {
+      icon: Zap,
+      label: 'WebR',
+      value: webrLoading ? 'Loading…' : webrReady ? 'Ready' : 'Starts on first R run',
+      sub: 'Started lazily so it never blocks Python or SQL',
+      status: webrLoading ? 'loading' : webrReady ? 'ok' : 'warn',
+    },
+    {
+      icon: Package,
+      label: 'DuckDB',
+      value: duckdbReady ? 'Ready' : 'Not loaded',
+      sub: 'SQL engine (WASM)',
+      status: duckdbReady ? 'ok' : 'warn',
     },
     {
       icon: Zap,

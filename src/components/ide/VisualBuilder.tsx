@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { Play, ArrowRight, BarChart2, TrendingUp, ScatterChart, PieChart, LayoutGrid, BoxSelect } from 'lucide-react';
+import { parseCSV } from '@/lib/csv';
 
 type ChartType = 'Bar' | 'Line' | 'Scatter' | 'Pie' | 'Histogram' | 'Box';
 type AggType   = 'None' | 'Count' | 'Mean' | 'Sum' | 'Max' | 'Min';
@@ -23,21 +24,23 @@ export interface VisualBuilderProps {
 }
 
 function parseColumns(csvData: string): { all: string[]; numeric: string[] } {
-  const lines  = csvData.trim().split('\n');
-  if (lines.length < 2) return { all: [], numeric: [] };
+  const { headers, rows } = parseCSV(csvData, { maxRows: 5 });
+  if (headers.length === 0) return { all: [], numeric: [] };
 
-  const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
-
-  // Detect numeric columns by sampling first 5 data rows
-  const sampleRows = lines.slice(1, 6);
+  // Detect numeric columns by sampling the first five data rows.
   const numeric = headers.filter((_, ci) => {
-    return sampleRows.some(row => {
-      const cols = row.split(',');
-      return !isNaN(parseFloat(cols[ci])) && cols[ci]?.trim() !== '';
+    return rows.some(row => {
+      const cell = row[ci]?.trim();
+      return cell !== undefined && cell !== '' && !isNaN(parseFloat(cell));
     });
   });
 
   return { all: headers, numeric };
+}
+
+/** Python string literal for a column name (quotes/backslashes escaped). */
+function pyString(value: string): string {
+  return JSON.stringify(value);
 }
 
 function buildCode(
@@ -49,6 +52,10 @@ function buildCode(
 ): string {
   const needsY = chartType !== 'Histogram' && chartType !== 'Pie';
   const needsAgg = (chartType === 'Bar' || chartType === 'Line') && agg !== 'None' && needsY;
+
+  const x = pyString(xCol);
+  const y = pyString(yCol || xCol);
+  const color = colorCol ? pyString(colorCol) : '';
 
   const lines: string[] = [
     `# Visual Builder — ${chartType} Chart`,
@@ -63,9 +70,9 @@ function buildCode(
     const aggFunc = agg.toLowerCase();
     lines.push(`# Aggregate data`);
     if (colorCol) {
-      lines.push(`agg_df = df.groupby(['${xCol}', '${colorCol}'], as_index=False)['${yCol}'].${aggFunc}()`);
+      lines.push(`agg_df = df.groupby([${x}, ${color}], as_index=False)[${y}].${aggFunc}()`);
     } else {
-      lines.push(`agg_df = df.groupby('${xCol}', as_index=False)['${yCol}'].${aggFunc}()`);
+      lines.push(`agg_df = df.groupby(${x}, as_index=False)[${y}].${aggFunc}()`);
     }
     lines.push(`df = agg_df`);
     lines.push(``);
@@ -75,42 +82,42 @@ function buildCode(
 
   if (chartType === 'Bar') {
     if (colorCol) {
-      lines.push(`for val in df['${colorCol}'].unique():`);
-      lines.push(`    sub = df[df['${colorCol}'] == val]`);
-      lines.push(`    fig.add_trace(go.Bar(x=sub['${xCol}'], y=sub['${yCol}'], name=str(val)))`);
+      lines.push(`for val in df[${color}].unique():`);
+      lines.push(`    sub = df[df[${color}] == val]`);
+      lines.push(`    fig.add_trace(go.Bar(x=sub[${x}], y=sub[${y}], name=str(val)))`);
     } else {
       lines.push(`fig.add_trace(go.Bar(`);
-      lines.push(`    x=df['${xCol}'],`);
-      lines.push(`    y=df['${yCol}' if '${yCol}' else '${xCol}'],`);
+      lines.push(`    x=df[${x}],`);
+      lines.push(`    y=df[${y}],`);
       lines.push(`    marker_color='#3b82f6',`);
       lines.push(`))`);
     }
   } else if (chartType === 'Line') {
     if (colorCol) {
-      lines.push(`for val in df['${colorCol}'].unique():`);
-      lines.push(`    sub = df[df['${colorCol}'] == val]`);
-      lines.push(`    fig.add_trace(go.Scatter(x=sub['${xCol}'], y=sub['${yCol}'], mode='lines+markers', name=str(val)))`);
+      lines.push(`for val in df[${color}].unique():`);
+      lines.push(`    sub = df[df[${color}] == val]`);
+      lines.push(`    fig.add_trace(go.Scatter(x=sub[${x}], y=sub[${y}], mode='lines+markers', name=str(val)))`);
     } else {
       lines.push(`fig.add_trace(go.Scatter(`);
-      lines.push(`    x=df['${xCol}'],`);
-      lines.push(`    y=df['${yCol}'],`);
+      lines.push(`    x=df[${x}],`);
+      lines.push(`    y=df[${y}],`);
       lines.push(`    mode='lines+markers',`);
       lines.push(`    line=dict(color='#3b82f6', width=2),`);
       lines.push(`))`);
     }
   } else if (chartType === 'Scatter') {
     lines.push(`fig.add_trace(go.Scatter(`);
-    lines.push(`    x=df['${xCol}'],`);
-    lines.push(`    y=df['${yCol}'],`);
+    lines.push(`    x=df[${x}],`);
+    lines.push(`    y=df[${y}],`);
     lines.push(`    mode='markers',`);
     if (colorCol) {
-      lines.push(`    marker=dict(color=df['${colorCol}'], colorscale='Viridis', showscale=True, size=6),`);
+      lines.push(`    marker=dict(color=df[${color}], colorscale='Viridis', showscale=True, size=6),`);
     } else {
       lines.push(`    marker=dict(color='#3b82f6', size=6, opacity=0.7),`);
     }
     lines.push(`))`);
   } else if (chartType === 'Pie') {
-    lines.push(`vc = df['${xCol}'].value_counts().head(10)`);
+    lines.push(`vc = df[${x}].value_counts().head(10)`);
     lines.push(`fig.add_trace(go.Pie(`);
     lines.push(`    labels=vc.index.tolist(),`);
     lines.push(`    values=vc.values.tolist(),`);
@@ -118,18 +125,18 @@ function buildCode(
     lines.push(`))`);
   } else if (chartType === 'Histogram') {
     lines.push(`fig.add_trace(go.Histogram(`);
-    lines.push(`    x=df['${xCol}'],`);
+    lines.push(`    x=df[${x}],`);
     lines.push(`    nbinsx=30,`);
     lines.push(`    marker_color='#3b82f6',`);
     lines.push(`    opacity=0.8,`);
     lines.push(`))`);
   } else if (chartType === 'Box') {
     if (colorCol) {
-      lines.push(`for val in df['${colorCol}'].unique():`);
-      lines.push(`    sub = df[df['${colorCol}'] == val]`);
-      lines.push(`    fig.add_trace(go.Box(y=sub['${xCol}'], name=str(val)))`);
+      lines.push(`for val in df[${color}].unique():`);
+      lines.push(`    sub = df[df[${color}] == val]`);
+      lines.push(`    fig.add_trace(go.Box(y=sub[${x}], name=str(val)))`);
     } else {
-      lines.push(`fig.add_trace(go.Box(y=df['${xCol}'], name='${xCol}', marker_color='#3b82f6'))`);
+      lines.push(`fig.add_trace(go.Box(y=df[${x}], name=${x}, marker_color='#3b82f6'))`);
     }
   }
 
@@ -138,7 +145,7 @@ function buildCode(
     : `${chartType}: ${xCol}`;
 
   lines.push(`fig.update_layout(`);
-  lines.push(`    title='${title}',`);
+  lines.push(`    title=${pyString(title)},`);
   lines.push(`    template='plotly_dark',`);
   lines.push(`    paper_bgcolor='rgba(0,0,0,0)',`);
   lines.push(`    plot_bgcolor='rgba(0,0,0,0)',`);
@@ -146,7 +153,7 @@ function buildCode(
   lines.push(`    height=500,`);
   lines.push(`)`);
   lines.push(`_fig = fig`);
-  lines.push(`print(f"Chart generated: ${title}")`);
+  lines.push(`print(f"Chart generated: ${title.replace(/"/g, '')}")`);
 
   return lines.join('\n');
 }
@@ -164,6 +171,10 @@ export function VisualBuilder({ csvData, onGenerateCode, onSwitchToEditor }: Vis
   const needsAgg = chartType === 'Bar' || chartType === 'Line';
 
   const handleGenerate = () => {
+    // Only generate code for columns that actually exist in the header row.
+    if (!allCols.includes(xCol)) return;
+    if (needsY && yCol && !allCols.includes(yCol)) return;
+    if (colorCol && !allCols.includes(colorCol)) return;
     const code = buildCode(chartType, xCol, yCol, colorCol, agg);
     onGenerateCode(code);
   };
