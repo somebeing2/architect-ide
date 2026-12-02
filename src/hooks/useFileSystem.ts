@@ -38,10 +38,12 @@ export function useFileSystem() {
                 files
             };
 
-        } catch (err: any) {
+        } catch (err: unknown) {
             setLoading(false);
-            if (err.name !== 'AbortError') {
-                setError(err.message || 'Failed to open directory');
+            const name = err instanceof DOMException ? err.name : '';
+            if (name !== 'AbortError') {
+                const message = err instanceof Error ? err.message : String(err);
+                setError(message || 'Failed to open directory');
                 throw err;
             }
             return null;
