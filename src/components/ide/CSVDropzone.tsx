@@ -6,6 +6,8 @@ interface CSVDropzoneProps {
   onExcelLoaded?: (buffer: ArrayBuffer, fileName: string) => void;
   fileName?: string;
   onClear: () => void;
+  /** Render a small toolbar button instead of the full drop target. */
+  compact?: boolean;
 }
 
 const EXCEL_EXTS = ['.xlsx', '.xls'];
@@ -14,7 +16,7 @@ function isExcel(name: string) {
   return EXCEL_EXTS.some(ext => name.toLowerCase().endsWith(ext));
 }
 
-export function CSVDropzone({ onFileLoaded, onExcelLoaded, fileName, onClear }: CSVDropzoneProps) {
+export function CSVDropzone({ onFileLoaded, onExcelLoaded, fileName, onClear, compact = false }: CSVDropzoneProps) {
   const [isDragging, setIsDragging] = useState(false);
 
   const handleFile = useCallback((file: File) => {
@@ -47,17 +49,49 @@ export function CSVDropzone({ onFileLoaded, onExcelLoaded, fileName, onClear }: 
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) handleFile(file);
+    e.target.value = '';
   }, [handleFile]);
 
   if (fileName) {
     return (
       <div className="flex items-center gap-2 px-3 py-1.5 bg-secondary rounded text-sm">
         <FileSpreadsheet className="w-4 h-4 text-accent" />
-        <span className="text-foreground font-mono text-xs">{fileName}</span>
-        <button onClick={onClear} className="ml-1 text-muted-foreground hover:text-destructive transition-colors">
+        <span className="text-foreground font-mono text-xs" data-testid="file-name">{fileName}</span>
+        <label
+          title="Replace dataset"
+          className="ml-1 cursor-pointer text-muted-foreground hover:text-primary transition-colors"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          <input type="file" accept=".csv,.xlsx,.xls" onChange={handleInputChange} className="hidden" aria-label="Replace dataset" />
+        </label>
+        <button
+          onClick={onClear}
+          title="Clear dataset"
+          aria-label="Clear dataset"
+          className="text-muted-foreground hover:text-destructive transition-colors"
+        >
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
+    );
+  }
+
+  if (compact) {
+    return (
+      <label
+        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+        onDragLeave={() => setIsDragging(false)}
+        onDrop={handleDrop}
+        className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium cursor-pointer transition-colors ml-1 ${
+          isDragging
+            ? 'bg-primary/20 text-primary'
+            : 'bg-secondary text-secondary-foreground hover:bg-secondary/80'
+        }`}
+      >
+        <Upload className="w-3.5 h-3.5" />
+        Upload CSV
+        <input type="file" accept=".csv,.xlsx,.xls" onChange={handleInputChange} className="hidden" />
+      </label>
     );
   }
 
